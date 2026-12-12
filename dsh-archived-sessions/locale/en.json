@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Archived sessions",
+    "description": "Lists only archived sessions and lets you restore one to its workspace or delete it permanently, one row at a time or in bulk for sessions untouched for 7, 15, or 30 days. Open Settings, then Archived sessions. Unarchive puts the session back in its workspace. Delete permanently asks for confirmation and then removes the stored conversation log, the workspace entries, cached session metadata, and session-scoped browser keys from this machine; bulk buttons delete every archived session whose last activity is older than the chosen age, after showing how many that is. Deletion cannot be undone and the session cannot be recovered from DSH afterwards, while archiving alone never deletes anything. Sessions open in this Host or still running work are skipped. The page reuses the session list already synced to the page and adds no model requests. Disabling the bundle hides the page and leaves archived sessions untouched."
+  }
+}
