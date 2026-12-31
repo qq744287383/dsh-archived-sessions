@@ -1,19 +1,17 @@
 /**
  * Host half of the archived-sessions bundle.
  *
- * DeepSeek Harness can archive a Session but has no API that deletes one, so
- * this plugin adds the missing operation: a Client-callable RPC channel that
- * removes an *archived* Session's stored data and every registry row that
- * points at it. The Client half renders the "Archived sessions" settings page
- * and calls the `delete` endpoint after the user confirms.
- *
- * Deletion order is deliberate: stored files first, registry rows afterwards.
- * A crash then leaves at worst an orphan directory (a state that already
- * occurs naturally) instead of a session that still looks restorable in the
- * sidebar.
+ * DSH 0.4 can permanently delete a Session through
+ * `ctx.workspaceRegistry.deleteSession()`, which stops the Session's work,
+ * takes its write lock, removes the stored history of the root and its
+ * subagent/side-conversation descendants, and drops every registry reference
+ * (workspace accounts, archive set, pin set). This plugin exposes that
+ * operation to the browser for *archived* Sessions only, plus the age survey
+ * the page needs for its 7 / 15 / 30 day bulk buttons, and cleans the one
+ * cache the deletion does not touch (the projection-cache record).
  */
 import { rm, stat } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { homedir } from 'node:os'
 
 /** Absolute Connection RPC channel owned by this plugin. */
@@ -23,6 +21,9 @@ const CHANNEL = '/archived-sessions'
 const PROJECTION_DOMAIN = 'session_projcache'
 const PROJECTION_TABLE = 'sessions'
 
+/** Milliseconds in one day, for age thresholds. */
+const DAY_MS = 24 * 60 * 60 * 1000
+
 /** Services this bundle needs. */
 export const inject = ['connection', 'workspaceRegistry', 'sessionPersistence', 'sessions']
 
@@ -31,25 +32,6 @@ const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/
 
 /** Delete requests run one at a time so two clicks cannot interleave. */
 let queue = Promise.resolve()
-
-/**
- * Encode a Session id as one filesystem segment, mirroring the JSONL backend.
- * Only needed to recognise the directory name; ids are usually plain slugs.
- * @param raw - Session id.
- * @returns the encoded segment.
- */
-function encodeSegment(raw) {
-  if (raw === '.') return '~002E'
-  if (raw === '..') return '~002E~002E'
-  let out = ''
-  for (let index = 0; index < raw.length; index += 1) {
-    const code = raw.charCodeAt(index)
-    const character = String.fromCharCode(code)
-    if (character !== '~' && /^[A-Za-z0-9._-]$/.test(character)) out += character
-    else out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
-  }
-  return out
-}
 
 /**
  * Resolve the DSH home the way the runtime does, without importing internals.
@@ -93,113 +75,34 @@ async function locateSessionDirectory(ctx, sessionId) {
   const snapshot = await ctx.sessionPersistence.stat(sessionId)
   const location = snapshot?.location
   if (location !== undefined && typeof location.path === 'string' && location.path.length > 0) {
-    return dirname(location.path)
+    return { directory: location.path.replace(/[/\\][^/\\]+$/, ''), logPath: location.path, header: snapshot.header }
   }
   return undefined
 }
 
 /**
- * Confirm the directory really is this Session's own directory before deleting.
- * @param directory - directory reported by the persistence backend.
- * @param sessionId - Session id that must own it.
- */
-function assertOwnedDirectory(directory, sessionId) {
-  const name = basename(directory)
-  if (name !== encodeSegment(sessionId) && name !== sessionId) {
-    throw new Error(`refusing to delete ${directory}: directory name does not own ${sessionId}`)
-  }
-}
-
-/**
- * Collect pending work on one Session, the same waterfall archiving consults.
+ * Last activity of one Session, from durable facts only.
+ *
+ * The header records creation; the log file's mtime records the last write, so
+ * the newer of the two is the honest "untouched since" instant. A Session whose
+ * files are already gone reports no timestamp.
  * @param ctx - Host plugin context.
  * @param sessionId - Session id.
- * @returns the non-empty activity kinds.
+ * @returns the last-activity epoch milliseconds, or undefined when unknown.
  */
-async function collectActivity(ctx, sessionId) {
-  try {
-    const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
-    return Array.isArray(activity) ? activity : []
-  } catch {
-    return []
-  }
-}
-
-/**
- * Delete one archived Session's stored data and the registry rows naming it.
- * @param ctx - Host plugin context.
- * @param sessionId - Session id.
- * @returns the RPC result payload.
- */
-async function purgeSession(ctx, sessionId) {
-  const registry = ctx.workspaceRegistry
-  if (!registry.archivedSessionIds.includes(sessionId)) {
-    return failure('not-archived', 'Only archived sessions can be deleted permanently.', { sessionId })
-  }
-  if (ctx.sessions.get(sessionId) !== undefined) {
-    return failure('in-use', 'This session is open in the current Host; close it before deleting.', { sessionId })
-  }
-  const activity = await collectActivity(ctx, sessionId)
-  if (activity.length > 0) {
-    return failure('in-use', `This session still has pending work (${activity.join(', ')}).`, { sessionId, activity })
-  }
-
-  let directory
-  let located = false
-  try {
-    directory = await locateSessionDirectory(ctx, sessionId)
-    located = true
-  } catch {
-    // An unreadable or half-deleted store must not block the registry cleanup
-    // below; only a directory this Session does not own is a hard refusal.
-    directory = undefined
-  }
-  if (located && directory !== undefined) {
-    try {
-      assertOwnedDirectory(directory, sessionId)
-    } catch (error) {
-      return failure('refused', error instanceof Error ? error.message : String(error), { sessionId })
-    }
-  }
-
-  const removed = { stored: false, directoryChecked: located, archiveEntry: false, workspaceSlots: 0, projection: false, leftovers: [] }
-
-  if (directory !== undefined) {
-    await rm(directory, { recursive: true, force: true })
-    removed.stored = true
-  }
-
-  // `unarchiveSession` tolerates a session whose files are already gone.
-  await registry.unarchiveSession(sessionId)
-  removed.archiveEntry = true
-
-  for (const workspace of registry.list()) {
-    if (workspace.sessionIds.includes(sessionId)) {
-      await workspace.detachSession(sessionId)
-      removed.workspaceSlots += 1
-    }
-  }
-
-  removed.projection = await purgeProjectionRecord(ctx, sessionId)
-
-  for (const leftover of leftoverDirectories(sessionId)) {
-    try {
-      await rm(leftover, { recursive: true, force: true })
-      removed.leftovers.push(leftover)
-    } catch {
-      // Best effort: another plugin's restore store may be locked or absent.
-    }
-  }
-
-  return {
-    ok: true,
-    value: { sessionId, directory: directory ?? null, removed },
-  }
+async function lastActivityOf(ctx, sessionId) {
+  const found = await locateSessionDirectory(ctx, sessionId).catch(() => undefined)
+  if (found === undefined) return undefined
+  const created = typeof found.header?.createdAt === 'number' ? found.header.createdAt : 0
+  const written = await stat(found.logPath).then((info) => info.mtimeMs, () => 0)
+  const newest = Math.max(created, written)
+  return newest > 0 ? newest : undefined
 }
 
 /**
  * Drop the projection-cache record, which still carries the project path, title
- * and stats of the deleted Session.
+ * and stats of the deleted Session. `workspace/session-deleted` has no listener
+ * in the cache, so nothing else removes it.
  * @param ctx - Host plugin context.
  * @param sessionId - Session id.
  * @returns whether a record existed.
@@ -225,8 +128,8 @@ async function purgeProjectionRecord(ctx, sessionId) {
 }
 
 /**
- * Directories other layers may keep for one Session and that survive a purge of
- * the canonical log: the cremator restore store and live-compact shadows.
+ * Directories other layers may keep for one Session and that survive the
+ * registry's deletion: the cremator restore store and live-compact shadows.
  * @param sessionId - Session id.
  * @returns candidate directories outside the canonical session store.
  */
@@ -239,48 +142,102 @@ function leftoverDirectories(sessionId) {
 }
 
 /**
- * Describe one Session for the page: archived state, stored data, live use.
+ * Remove those best-effort leftovers.
+ * @param sessionId - Session id.
+ * @returns the directories that were removed.
+ */
+async function removeLeftovers(sessionId) {
+  const removed = []
+  for (const leftover of leftoverDirectories(sessionId)) {
+    try {
+      await rm(leftover, { recursive: true, force: true })
+      removed.push(leftover)
+    } catch {
+      // Best effort: another plugin's restore store may be locked or absent.
+    }
+  }
+  return removed
+}
+
+/**
+ * Map a `deleteSession` refusal to a stable RPC failure.
+ * @param error - the thrown error.
+ * @param sessionId - Session id.
+ * @returns the RPC failure result.
+ */
+function classifyDeleteError(error, sessionId) {
+  const name = error instanceof Error ? error.name : ''
+  const message = error instanceof Error ? error.message : String(error)
+  switch (name) {
+    case 'WorkspaceUnknownSessionError':
+      return failure('unknown-session', 'This session no longer exists in this Host.', { sessionId })
+    case 'WorkspaceSessionDeleteOriginError':
+      return failure('origin-refused', 'This session is a subagent session; delete the session that created it instead.', { sessionId })
+    case 'WorkspaceSessionDeleteUnsupportedError':
+      return failure('unsupported', 'The active session storage backend does not support deletion.', { sessionId })
+    case 'WorkspaceSessionReleaseTimeoutError':
+      return failure('release-timeout', 'The session could not release its running work in time; try again shortly.', { sessionId })
+    case 'SessionAlreadyOwnedError':
+      return failure('in-use', 'Another DSH process is writing this session; close it there first.', { sessionId })
+    case 'WorkspaceSessionDeleteFailedError':
+      return failure('delete-failed', message, { sessionId })
+    default:
+      return failure('internal', message, { sessionId })
+  }
+}
+
+/**
+ * Permanently delete one archived Session through the registry.
  * @param ctx - Host plugin context.
  * @param sessionId - Session id.
  * @returns the RPC result payload.
  */
-async function inspectSession(ctx, sessionId) {
-  const directory = await locateSessionDirectory(ctx, sessionId).catch(() => undefined)
+async function deleteOne(ctx, sessionId) {
+  const registry = ctx.workspaceRegistry
+  if (!registry.archivedSessionIds.includes(sessionId)) {
+    return failure('not-archived', 'Only archived sessions can be deleted permanently.', { sessionId })
+  }
+  if (ctx.sessions.get(sessionId) !== undefined) {
+    return failure('in-use', 'This session is open in the current Host; close it before deleting.', { sessionId })
+  }
+
+  let deleted
+  try {
+    deleted = await registry.deleteSession(sessionId)
+  } catch (error) {
+    if (error instanceof Error && error.name === 'WorkspaceUnknownSessionError') {
+      // A ghost archive entry: nothing is stored, so drop the dangling id.
+      await registry.unarchiveSession(sessionId)
+      const projection = await purgeProjectionRecord(ctx, sessionId)
+      return {
+        ok: true,
+        value: {
+          sessionId,
+          ghost: true,
+          deleted: [],
+          removed: { stored: false, registry: true, projection, leftovers: [] },
+        },
+      }
+    }
+    return classifyDeleteError(error, sessionId)
+  }
+
+  const projection = await purgeProjectionRecord(ctx, sessionId)
+  const leftovers = await removeLeftovers(sessionId)
   return {
     ok: true,
     value: {
       sessionId,
-      archived: ctx.workspaceRegistry.archivedSessionIds.includes(sessionId),
-      open: ctx.sessions.get(sessionId) !== undefined,
-      stored: directory !== undefined,
-      directory: directory ?? null,
+      ghost: false,
+      deleted: Array.isArray(deleted) ? [...deleted] : [sessionId],
+      removed: {
+        stored: true,
+        registry: true,
+        projection,
+        leftovers,
+      },
     },
   }
-}
-
-/** Milliseconds in one day, for age thresholds. */
-const DAY_MS = 24 * 60 * 60 * 1000
-
-/**
- * Last activity of one archived Session, from durable facts only.
- *
- * The header records creation; the log file's mtime records the last write, so
- * the newer of the two is the honest "untouched since" instant. A Session whose
- * files are already gone reports no timestamp.
- * @param ctx - Host plugin context.
- * @param sessionId - Session id.
- * @returns the last-activity epoch milliseconds, or undefined when unknown.
- */
-async function lastActivityOf(ctx, sessionId) {
-  const snapshot = await ctx.sessionPersistence.stat(sessionId).catch(() => undefined)
-  if (snapshot === undefined) return undefined
-  const created = typeof snapshot.header?.createdAt === 'number' ? snapshot.header.createdAt : 0
-  const path = snapshot.location?.path
-  const written = typeof path === 'string'
-    ? await stat(path).then((info) => info.mtimeMs, () => 0)
-    : 0
-  const newest = Math.max(created, written)
-  return newest > 0 ? newest : undefined
 }
 
 /**
@@ -300,6 +257,26 @@ async function surveyArchived(ctx) {
     })
   }
   return { ok: true, value: { now: Date.now(), items } }
+}
+
+/**
+ * Describe one Session for the page: archived state, stored data, live use.
+ * @param ctx - Host plugin context.
+ * @param sessionId - Session id.
+ * @returns the RPC result payload.
+ */
+async function inspectSession(ctx, sessionId) {
+  const found = await locateSessionDirectory(ctx, sessionId).catch(() => undefined)
+  return {
+    ok: true,
+    value: {
+      sessionId,
+      archived: ctx.workspaceRegistry.archivedSessionIds.includes(sessionId),
+      open: ctx.sessions.get(sessionId) !== undefined,
+      stored: found !== undefined,
+      directory: found?.directory ?? null,
+    },
+  }
 }
 
 /**
@@ -323,11 +300,25 @@ async function purgeOlderThan(ctx, days) {
       skipped.push({ sessionId, reason: 'too-recent' })
       continue
     }
-    const result = await purgeSession(ctx, sessionId)
+    const result = await deleteOne(ctx, sessionId)
     if (result.ok) deleted.push(sessionId)
     else failed.push({ sessionId, code: result.error.code, message: result.error.message })
   }
   return { ok: true, value: { days, cutoff, deleted, skipped, failed } }
+}
+
+/**
+ * Run one endpoint body, turning an unexpected throw into a failed result.
+ * @param body - endpoint implementation.
+ * @param endpoint - endpoint name reported with the failure.
+ * @returns the RPC result.
+ */
+async function guard(body, endpoint) {
+  try {
+    return await body()
+  } catch (error) {
+    return failure('internal', error instanceof Error ? error.message : String(error), { endpoint })
+  }
 }
 
 /**
@@ -358,23 +349,9 @@ async function dispatch(ctx, endpoint, payload, peer) {
   }
   return await guard(async () => {
     if (endpoint === 'inspect') return await inspectSession(ctx, sessionId)
-    if (endpoint === 'delete') return await purgeSession(ctx, sessionId)
+    if (endpoint === 'delete') return await deleteOne(ctx, sessionId)
     return failure('unknown-endpoint', `Unknown endpoint: ${endpoint}`)
   }, endpoint)
-}
-
-/**
- * Run one endpoint body, turning an unexpected throw into a failed result.
- * @param body - endpoint implementation.
- * @param endpoint - endpoint name reported with the failure.
- * @returns the RPC result.
- */
-async function guard(body, endpoint) {
-  try {
-    return await body()
-  } catch (error) {
-    return failure('internal', error instanceof Error ? error.message : String(error), { endpoint })
-  }
 }
 
 /**

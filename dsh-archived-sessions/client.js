@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
       surveyFailed: 'Could not read session ages.',
       unavailable: 'This page needs the workspace session list, which is not available in this view.',
       crash: 'This page failed to render.',
-      runningBlocked: 'This session still has running work, so it cannot be deleted yet.',
+      runningNote: 'Deleting stops this session\u2019s running work first.',
     }
 
     const zh = {
@@ -103,7 +103,7 @@ window.__ModuleLoader__.load({
       surveyFailed: '无法读取会话时间信息。',
       unavailable: '该页面需要工作区会话列表，当前视图未提供。',
       crash: '该页面渲染失败。',
-      runningBlocked: '该会话仍有正在运行的任务，暂时无法删除。',
+      runningNote: '删除时会先停止该会话正在运行的任务。',
     }
 
     const css = `
@@ -517,7 +517,7 @@ window.__ModuleLoader__.load({
                 row.lastActivity === null
                   ? null
                   : h('span', null, t('lastActivity', { time: formatTime(row.lastActivity, locale) }))),
-              row.running ? h('div', { className: 'das-row-warn' }, t('runningBlocked')) : null),
+              row.running ? h('div', { className: 'das-row-warn' }, t('runningNote')) : null),
             h('div', { className: 'das-row-actions' },
               h('button', {
                 type: 'button',
@@ -530,8 +530,7 @@ window.__ModuleLoader__.load({
                 : h('button', {
                   type: 'button',
                   className: 'das-button das-button-danger',
-                  disabled: busy || row.running || bulkBusy,
-                  title: row.running ? t('runningBlocked') : undefined,
+                  disabled: busy || bulkBusy,
                   onClick: () => { setConfirmId(row.id); setBulkDays(null) },
                 }, t('delete'))),
             confirming
@@ -589,7 +588,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'uiWorkspace', 'connection'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'connection'],
       apply(ctx) {
         const t = ctx.locale.bind(NS)
         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'archived-sessions: dictionaries')

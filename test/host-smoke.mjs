@@ -1,8 +1,10 @@
 /**
  * Host-half smoke test for @local/archived-sessions.
  *
- * Runs the plugin's `apply` against a fake context and a scratch DSH home so the
- * purge sequence can be observed without touching the real profile.
+ * Runs the plugin's `apply` against a fake context that models the 0.4
+ * `workspaceRegistry.deleteSession()` contract, and a scratch DSH home so the
+ * projection-cache and leftover cleanup can be observed without touching the
+ * real profile.
  */
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -11,25 +13,59 @@ import assert from 'node:assert/strict'
 
 const plugin = await import('../dsh-archived-sessions/index.js')
 
-/** @returns the plugin's RPC handler captured from a fake context. */
+/** Error classes with the names the real registry throws. */
+class WorkspaceUnknownSessionError extends Error {
+  constructor(id) { super(`cannot delete session '${id}': unknown`); this.name = 'WorkspaceUnknownSessionError' }
+}
+class WorkspaceSessionDeleteOriginError extends Error {
+  constructor(id) { super(`cannot delete session '${id}': subagent`); this.name = 'WorkspaceSessionDeleteOriginError' }
+}
+class WorkspaceSessionDeleteUnsupportedError extends Error {
+  constructor(id) { super(`cannot delete session '${id}': unsupported`); this.name = 'WorkspaceSessionDeleteUnsupportedError' }
+}
+class SessionAlreadyOwnedError extends Error {
+  constructor(id) { super(`session "${id}" is already owned`); this.name = 'SessionAlreadyOwnedError' }
+}
+
+/**
+ * Build one plugin harness.
+ * @param options - registry, session, and store doubles.
+ * @returns the captured handler plus the observable fake state.
+ */
 function createHarness(options = {}) {
   const state = {
-    archived: options.archived ?? [],
-    workspaces: [],
+    archived: [...(options.archived ?? [])],
     sessions: options.sessions ?? new Map(),
     stats: options.stats ?? new Map(),
     statThrows: options.statThrows ?? false,
-    activity: options.activity ?? [],
-    detachCalls: [],
+    deleteThrows: options.deleteThrows ?? new Map(),
+    deleted: [],
     unarchiveCalls: [],
     handler: undefined,
+    channel: undefined,
   }
-  state.workspaces = (options.workspaceSessions ?? []).map((ids) => makeWorkspace(ids, state.detachCalls))
-  const ctx = {
-    effect(fn) {
-      const disposer = fn()
-      return disposer
+  const registry = {
+    get archivedSessionIds() { return state.archived },
+    list: () => [],
+    unarchiveSession: async (id) => {
+      state.unarchiveCalls.push(id)
+      const at = state.archived.indexOf(id)
+      if (at !== -1) state.archived.splice(at, 1)
     },
+    deleteSession: async (id) => {
+      const thrown = state.deleteThrows.get(id)
+      if (thrown !== undefined) throw thrown
+      const stat = state.stats.get(id)
+      if (stat === undefined) throw new WorkspaceUnknownSessionError(id)
+      // The real registry removes stored history and every registry reference.
+      const at = state.archived.indexOf(id)
+      if (at !== -1) state.archived.splice(at, 1)
+      state.deleted.push(id)
+      return [id]
+    },
+  }
+  const ctx = {
+    effect(fn) { return fn() },
     connection: {
       rpc: {
         handle(channel, handler) {
@@ -39,16 +75,7 @@ function createHarness(options = {}) {
         },
       },
     },
-    workspaceRegistry: {
-      archivedSessionIds: state.archived,
-      list: () => state.workspaces,
-      unarchiveSession: async (id) => {
-        state.unarchiveCalls.push(id)
-        // The real registry removes the id from the archive set it reports.
-        const at = state.archived.indexOf(id)
-        if (at !== -1) state.archived.splice(at, 1)
-      },
-    },
+    workspaceRegistry: registry,
     sessionPersistence: {
       stat: async (id) => {
         if (state.statThrows) throw new Error('store unavailable')
@@ -58,8 +85,7 @@ function createHarness(options = {}) {
     sessions: {
       get: (id) => state.sessions.get(id),
     },
-    get: (name) => (name === 'storageDomain' ? undefined : undefined),
-    waterfall: async (_name, _payload, fallback) => (state.activity.length === 0 ? fallback() : state.activity),
+    get: () => undefined,
   }
   plugin.apply(ctx)
   return { state, call: (endpoint, payload, peer = owner) => state.handler(endpoint, payload, undefined, peer) }
@@ -67,7 +93,6 @@ function createHarness(options = {}) {
 
 /** owner peer admitted by the browser transport. */
 const owner = { principal: { kind: 'owner' } }
-
 /** non-owner peer. */
 const guest = { principal: { kind: 'client' } }
 
@@ -79,7 +104,7 @@ const sessionId = 'session-3f9c'
 const sessionDir = join(project, sessionId)
 await mkdir(sessionDir, { recursive: true })
 await writeFile(join(sessionDir, 'session.v4.jsonl.zstd'), 'log')
-await writeFile(join(sessionDir, 'session.lock'), '')
+const logPath = join(sessionDir, 'session.v4.jsonl.zstd')
 
 const projCacheDir = join(home, 'storages', 'session_projcache', 'sessions')
 await mkdir(projCacheDir, { recursive: true })
@@ -94,29 +119,13 @@ await mkdir(shadowDir, { recursive: true })
 await writeFile(join(shadowDir, 'shadow.txt'), 'x')
 
 const otherId = 'session-keep'
-const otherDir = join(project, otherId)
-await mkdir(otherDir, { recursive: true })
-await writeFile(join(otherDir, 'session.v4.jsonl.zstd'), 'log')
-
-/**
- * The Workspace entity the registry would hand back; `sessionIds` is a live
- * getter so detach is observable.
- */
-function makeWorkspace(ids, detachSink) {
-  const record = { sessionIds: [...ids] }
-  return {
-    get sessionIds() { return record.sessionIds },
-    detachSession: async (id) => {
-      record.sessionIds = record.sessionIds.filter((entry) => entry !== id)
-      detachSink.push(id)
-    },
-  }
-}
+const otherLog = join(project, otherId, 'session.v4.jsonl.zstd')
+await mkdir(join(project, otherId), { recursive: true })
+await writeFile(otherLog, 'log')
 
 const harness = createHarness({
   archived: [sessionId, otherId],
-  workspaceSessions: [[sessionId, otherId]],
-  stats: new Map([[sessionId, { location: { kind: 'file', path: join(sessionDir, 'session.v4.jsonl.zstd') } }]]),
+  stats: new Map([[sessionId, { header: { createdAt: 1 }, location: { kind: 'jsonl', path: logPath } }]]),
 })
 
 // ---- endpoint surface -------------------------------------------------------
@@ -125,13 +134,16 @@ const harness = createHarness({
   assert.equal(unknown.ok, false)
   assert.equal(unknown.error.code, 'unknown-endpoint')
   assert.equal(harness.state.channel, '/archived-sessions')
+  assert.deepEqual(plugin.inject.slice().sort(), ['connection', 'sessionPersistence', 'sessions', 'workspaceRegistry'])
 }
 
 // ---- authorization ----------------------------------------------------------
 {
-  const refused = await harness.call('delete', { sessionId }, guest)
-  assert.equal(refused.ok, false)
-  assert.equal(refused.error.code, 'forbidden')
+  for (const [endpoint, payload] of [['delete', { sessionId }], ['survey', {}], ['delete-older-than', { days: 7 }]]) {
+    const refused = await harness.call(endpoint, payload, guest)
+    assert.equal(refused.ok, false, `${endpoint} must refuse a non-owner`)
+    assert.equal(refused.error.code, 'forbidden')
+  }
 }
 
 // ---- payload validation -----------------------------------------------------
@@ -141,6 +153,8 @@ const harness = createHarness({
     assert.equal(result.ok, false, `payload ${JSON.stringify(payload)} must be refused`)
     assert.equal(result.error.code, 'invalid-payload')
   }
+  assert.equal((await harness.call('delete-older-than', { days: 0 })).error.code, 'invalid-payload')
+  assert.equal((await harness.call('delete-older-than', { days: '15' })).error.code, 'invalid-payload')
 }
 
 // ---- inspect ----------------------------------------------------------------
@@ -161,87 +175,56 @@ const harness = createHarness({
 
   const opened = createHarness({
     archived: [sessionId],
-    workspaceSessions: [[sessionId]],
-    stats: new Map([[sessionId, { location: { path: join(sessionDir, 'session.v4.jsonl.zstd') } }]]),
+    stats: new Map([[sessionId, { header: { createdAt: 1 }, location: { path: logPath } }]]),
     sessions: new Map([[sessionId, {}]]),
   })
   const openResult = await opened.call('delete', { sessionId })
   assert.equal(openResult.ok, false)
   assert.equal(openResult.error.code, 'in-use')
+  assert.deepEqual(opened.state.deleted, [], 'an open session is never deleted')
 
-  const busy = createHarness({
+  const owned = createHarness({
     archived: [sessionId],
-    workspaceSessions: [[sessionId]],
-    stats: new Map([[sessionId, { location: { path: join(sessionDir, 'session.v4.jsonl.zstd') } }]]),
-    activity: ['turn'],
+    stats: new Map([[sessionId, { header: { createdAt: 1 }, location: { path: logPath } }]]),
+    deleteThrows: new Map([[sessionId, new SessionAlreadyOwnedError(sessionId)]]),
   })
-  const busyResult = await busy.call('delete', { sessionId })
-  assert.equal(busyResult.ok, false)
-  assert.equal(busyResult.error.code, 'in-use')
-  assert.deepEqual(busyResult.error.details.activity, ['turn'])
-  // A refused delete leaves every artifact in place.
-  assert.equal(await readFile(join(sessionDir, 'session.v4.jsonl.zstd'), 'utf8'), 'log')
-}
+  const ownedResult = await owned.call('delete', { sessionId })
+  assert.equal(ownedResult.ok, false)
+  assert.equal(ownedResult.error.code, 'in-use')
 
-// ---- directory ownership guard ---------------------------------------------
-{
-  const lying = createHarness({
+  const subagent = createHarness({
     archived: [sessionId],
-    workspaceSessions: [[sessionId]],
-    stats: new Map([[sessionId, { location: { path: join(otherDir, 'session.v4.jsonl.zstd') } }]]),
+    stats: new Map([[sessionId, { header: { createdAt: 1 }, location: { path: logPath } }]]),
+    deleteThrows: new Map([[sessionId, new WorkspaceSessionDeleteOriginError(sessionId)]]),
   })
-  const result = await lying.call('delete', { sessionId })
-  assert.equal(result.ok, false)
-  assert.equal(result.error.code, 'refused')
-  assert.equal(await readFile(join(otherDir, 'session.v4.jsonl.zstd'), 'utf8'), 'log')
+  assert.equal((await subagent.call('delete', { sessionId })).error.code, 'origin-refused')
+
+  const unsupported = createHarness({
+    archived: [sessionId],
+    stats: new Map([[sessionId, { header: { createdAt: 1 }, location: { path: logPath } }]]),
+    deleteThrows: new Map([[sessionId, new WorkspaceSessionDeleteUnsupportedError(sessionId)]]),
+  })
+  assert.equal((await unsupported.call('delete', { sessionId })).error.code, 'unsupported')
 }
 
-// ---- no stored files, and an unreadable store, both still clean up ----------
-{
-  const ghostId = 'session-ghost'
-  const ghost = createHarness({
-    archived: [ghostId],
-    workspaceSessions: [[ghostId]],
-    stats: new Map(),
-  })
-  const ghostResult = await ghost.call('delete', { sessionId: ghostId })
-  assert.equal(ghostResult.ok, true, JSON.stringify(ghostResult))
-  assert.equal(ghostResult.value.removed.stored, false)
-  assert.equal(ghostResult.value.removed.archiveEntry, true)
-  assert.equal(ghostResult.value.removed.workspaceSlots, 1)
-
-  const brokenId = 'session-broken'
-  const broken = createHarness({
-    archived: [brokenId],
-    workspaceSessions: [[brokenId]],
-    statThrows: true,
-  })
-  const brokenResult = await broken.call('delete', { sessionId: brokenId })
-  assert.equal(brokenResult.ok, true, JSON.stringify(brokenResult))
-  assert.equal(brokenResult.value.removed.stored, false)
-  assert.equal(brokenResult.value.removed.directoryChecked, false)
-  assert.equal(brokenResult.value.removed.archiveEntry, true)
-}
-
-// ---- the real purge ---------------------------------------------------------
+// ---- the real delete --------------------------------------------------------
 {
   const result = await harness.call('delete', { sessionId })
   assert.equal(result.ok, true, JSON.stringify(result))
-  assert.equal(result.value.directory, sessionDir)
+  assert.equal(result.value.ghost, false)
+  assert.deepEqual(result.value.deleted, [sessionId])
   assert.equal(result.value.removed.stored, true)
-  assert.equal(result.value.removed.archiveEntry, true)
-  assert.equal(result.value.removed.workspaceSlots, 1)
+  assert.equal(result.value.removed.registry, true)
   assert.equal(result.value.removed.projection, true)
   assert.deepEqual(result.value.removed.leftovers.sort(), [shadowDir, crematorDir].sort())
 
-  await assert.rejects(readFile(join(sessionDir, 'session.v4.jsonl.zstd')))
+  // The registry owns the stored history; the plugin owns the leftovers.
+  assert.deepEqual(harness.state.deleted, [sessionId])
   await assert.rejects(readFile(join(projCacheDir, `${sessionId}.json`)))
   await assert.rejects(readFile(join(crematorDir, 'ledger.sqlite')))
   await assert.rejects(readFile(join(shadowDir, 'shadow.txt')))
-  assert.deepEqual(harness.state.unarchiveCalls, [sessionId])
-  assert.deepEqual(harness.state.detachCalls, [sessionId])
   // Unrelated sessions stay untouched.
-  assert.equal(await readFile(join(otherDir, 'session.v4.jsonl.zstd'), 'utf8'), 'log')
+  assert.equal(await readFile(otherLog, 'utf8'), 'log')
 }
 
 // ---- idempotent re-run ------------------------------------------------------
@@ -249,6 +232,32 @@ const harness = createHarness({
   const again = await harness.call('delete', { sessionId })
   assert.equal(again.ok, false)
   assert.equal(again.error.code, 'not-archived')
+}
+
+// ---- a ghost archive entry is unarchived instead of failing -----------------
+{
+  const ghostId = 'session-ghost'
+  const ghost = createHarness({ archived: [ghostId], stats: new Map() })
+  const result = await ghost.call('delete', { sessionId: ghostId })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.value.ghost, true)
+  assert.deepEqual(result.value.deleted, [])
+  assert.equal(result.value.removed.stored, false)
+  assert.deepEqual(ghost.state.unarchiveCalls, [ghostId])
+  assert.deepEqual(ghost.state.archived, [])
+}
+
+// ---- a broken stat does not block deletion of a real session ----------------
+{
+  const id = 'session-broken-stat'
+  const broken = createHarness({
+    archived: [id],
+    statThrows: true,
+    stats: new Map([[id, { header: { createdAt: 1 }, location: { path: logPath } }]]),
+  })
+  const result = await broken.call('delete', { sessionId: id })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(broken.state.deleted, [id])
 }
 
 // ---- age survey and bulk deletion ------------------------------------------
@@ -272,14 +281,14 @@ const harness = createHarness({
   const ancient = await makeSession('session-ancient', 40)
   const ghost = 'session-ghost-age'
 
+  const stats = new Map([
+    ['session-fresh', { header: { createdAt: 1 }, location: { path: fresh.log } }],
+    ['session-old', { header: { createdAt: 1 }, location: { path: old.log } }],
+    ['session-ancient', { header: { createdAt: 1 }, location: { path: ancient.log } }],
+  ])
   const bulk = createHarness({
     archived: ['session-fresh', 'session-old', 'session-ancient', ghost],
-    workspaceSessions: [['session-fresh', 'session-old', 'session-ancient', ghost]],
-    stats: new Map([
-      ['session-fresh', { location: { path: fresh.log } }],
-      ['session-old', { location: { path: old.log } }],
-      ['session-ancient', { location: { path: ancient.log } }],
-    ]),
+    stats,
   })
 
   const survey = await bulk.call('survey', {})
@@ -289,34 +298,15 @@ const harness = createHarness({
   assert.ok(Math.abs(ages.get('session-old') - (now - 20 * DAY)) < 5000)
   assert.ok(Math.abs(ages.get('session-fresh') - (now - 2 * DAY)) < 5000)
 
-  const refusedDays = await bulk.call('delete-older-than', { days: 0 })
-  assert.equal(refusedDays.ok, false)
-  assert.equal(refusedDays.error.code, 'invalid-payload')
-  const refusedString = await bulk.call('delete-older-than', { days: '15' })
-  assert.equal(refusedString.error.code, 'invalid-payload')
-
   const result = await bulk.call('delete-older-than', { days: 15 })
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.deepEqual(result.value.deleted.sort(), ['session-ancient', 'session-old'])
-  const skippedIds = result.value.skipped.map((entry) => entry.sessionId).sort()
-  assert.deepEqual(skippedIds, ['session-fresh', ghost])
-  assert.deepEqual(
-    result.value.skipped.map((entry) => entry.reason).sort(),
-    ['too-recent', 'unknown-age'],
-  )
+  assert.deepEqual(result.value.skipped.map((entry) => entry.sessionId).sort(), ['session-fresh', ghost])
+  assert.deepEqual(result.value.skipped.map((entry) => entry.reason).sort(), ['too-recent', 'unknown-age'])
   assert.deepEqual(result.value.failed, [])
-
-  await assert.rejects(readFile(old.log), 'an old session log is removed')
-  await assert.rejects(readFile(ancient.log), 'the oldest session log is removed')
+  assert.deepEqual(bulk.state.deleted.sort(), ['session-ancient', 'session-old'])
+  assert.deepEqual(bulk.state.archived, ['session-fresh', ghost], 'only the undeleted entries remain archived')
   assert.equal(await readFile(fresh.log, 'utf8'), 'log', 'a recent session is untouched')
-  assert.equal((await readFile(join(sessionsRoot, '--tmp-project--', otherId, 'session.v4.jsonl.zstd'), 'utf8')), 'log')
-}
-
-// ---- authorization covers the new endpoints -------------------------------
-{
-  const open = createHarness({ archived: [], workspaceSessions: [] })
-  assert.equal((await open.call('survey', {}, guest)).error.code, 'forbidden')
-  assert.equal((await open.call('delete-older-than', { days: 7 }, guest)).error.code, 'forbidden')
 }
 
 await rm(home, { recursive: true, force: true })

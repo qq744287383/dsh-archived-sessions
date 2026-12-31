@@ -294,7 +294,7 @@ const ctx = {
 }
 const unarchiveCalls = []
 
-assert.deepEqual(clientModule.inject.slice().sort(), ['connection', 'locale', 'sessions', 'slots', 'uiWorkspace'])
+assert.deepEqual(clientModule.inject.slice().sort(), ['connection', 'locale', 'slots', 'uiWorkspace'])
 clientModule.apply(ctx)
 
 // LocaleDict is Record<string, string>: a function value would break translate.
